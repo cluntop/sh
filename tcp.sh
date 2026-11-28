@@ -4,7 +4,7 @@
 # set -euo pipefail
 
 version="1.2.11"
-version_test="297"
+version_test="298"
 
 # ==================== 颜色定义 ====================
 RED='\033[31m'
@@ -362,13 +362,23 @@ net_mem() {
     local total_pages=$((sizeMb * 1024 / page_size_kb))
 
     # ================================================================
-    # 1) tcp_mem / udp_mem：内核原生 4.68% / 6.25% / 9.37%
+    # 1) tcp_mem / udp_mem：内核原生 4.7% / 6.25% / 9.4%
     # ================================================================
     local limit=$((total_pages / 16))
-    [[ $limit -lt 128 ]] && limit=128
-    local tcpLow=$((limit / 4 * 3))
+    [[ $limit -lt 256 ]] && limit=256
+    local tcpLow=$((limit * 3 / 4))
     local tcpMid=$limit
-    local tcpHigh=$((tcpLow * 2))
+    local tcpHigh=$((tcpLow * 3 / 2))
+
+    # 额外针对小内存收紧（重要）
+    if [ "$sizeMb" -le 1024 ]; then
+        # 1G 及以下：更保守
+        tcpHigh=$((tcpHigh * 2 / 3))
+        [[ $tcpHigh -lt $tcpMid ]] && tcpHigh=$((tcpMid + 1024))
+    elif [ "$sizeMb" -le 2048 ]; then
+        # 2G：轻微收紧
+        tcpHigh=$((tcpHigh * 5 / 6))
+    fi
 
     updateSysctlParam "net.ipv4.tcp_mem" "${tcpLow} ${tcpMid} ${tcpHigh}"
     updateSysctlParam "net.ipv4.udp_mem" "${tcpLow} ${tcpMid} ${tcpHigh}"
