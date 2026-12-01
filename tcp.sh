@@ -4,7 +4,7 @@
 # set -euo pipefail
 
 version="1.2.11"
-version_test="298"
+version_test="299"
 
 # ==================== 颜色定义 ====================
 RED='\033[31m'
@@ -329,6 +329,7 @@ get_effective_mem_mb() {
     [[ "$memtotal_kb" =~ ^[0-9]+$ ]] && [[ "$memtotal_kb" -gt 0 ]] || memtotal_kb=$((1024 * 1024))
     effective_kb=$memtotal_kb
 
+    # 兼容 Cgroup v2 内存上限
     if [[ -r /sys/fs/cgroup/memory.max ]]; then
         cg_bytes=$(cat /sys/fs/cgroup/memory.max 2>/dev/null)
         if [[ "$cg_bytes" =~ ^[0-9]+$ ]]; then
@@ -337,6 +338,7 @@ get_effective_mem_mb() {
         fi
     fi
 
+    # 兼容 Cgroup v1 内存上限
     if [[ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]]; then
         cg_bytes=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null)
         if [[ "$cg_bytes" =~ ^[0-9]+$ ]] && [[ "$cg_bytes" -lt $((1 << 60)) ]]; then
@@ -344,16 +346,15 @@ get_effective_mem_mb() {
             [[ "$cg_kb" -gt 0 && "$cg_kb" -lt "$effective_kb" ]] && effective_kb=$cg_kb
         fi
     fi
+
     echo $((effective_kb / 1024))
 }
-
 
 net_mem() {
     local sizeMb
     sizeMb=$(get_effective_mem_mb)
     [[ -z "$sizeMb" || "$sizeMb" -le 0 ]] && sizeMb=1024
 
-    # 动态获取 CPU 核心数，用于收包队列与软中断预算
     local cpu_cores
     cpu_cores=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
     [[ "$cpu_cores" -lt 1 ]] && cpu_cores=1
@@ -362,7 +363,7 @@ net_mem() {
     local total_pages=$((sizeMb * 1024 / page_size_kb))
 
     # ================================================================
-    # 1) tcp_mem / udp_mem：内核原生 4.7% / 6.25% / 9.4%
+    # 1) tcp_mem / udp_mem：按物理内存比例生成（大内存代理节点可适当放宽）
     # ================================================================
     local limit=$((total_pages / 16))
     [[ $limit -lt 256 ]] && limit=256
@@ -370,13 +371,10 @@ net_mem() {
     local tcpMid=$limit
     local tcpHigh=$((tcpLow * 3 / 2))
 
-    # 额外针对小内存收紧（重要）
     if [ "$sizeMb" -le 1024 ]; then
-        # 1G 及以下：更保守
         tcpHigh=$((tcpHigh * 2 / 3))
         [[ $tcpHigh -lt $tcpMid ]] && tcpHigh=$((tcpMid + 1024))
     elif [ "$sizeMb" -le 2048 ]; then
-        # 2G：轻微收紧
         tcpHigh=$((tcpHigh * 5 / 6))
     fi
 
@@ -384,34 +382,42 @@ net_mem() {
     updateSysctlParam "net.ipv4.udp_mem" "${tcpLow} ${tcpMid} ${tcpHigh}"
 
     # ================================================================
-    # 2) 单连接 TCP 窗口：期望窗口反推预算（Cloudflare 博客思路）
+    # 2) 单连接 TCP 窗口：按内存阶梯设定目标 BDP 窗口（解决 12MB 死锁问题）
     # ================================================================
-    local EXPECTED_MAX_WINDOW_MB=12
-    local TCP_ADV_WIN_SCALE=2
+    local EXPECTED_MAX_WINDOW_MB
+    if [ "$sizeMb" -ge 8192 ]; then
+        EXPECTED_MAX_WINDOW_MB=96    # 8G+ 内存：支撑 1Gbps @ 750ms+ 长肥管道
+    elif [ "$sizeMb" -ge 2048 ]; then
+        EXPECTED_MAX_WINDOW_MB=48    # 2G~8G 内存：支撑 1Gbps @ 380ms
+    else
+        EXPECTED_MAX_WINDOW_MB=12    # <=1G 小内存：防止单连接吃光内存
+    fi
+
+    # 需与外部 sysctl 的 net.ipv4.tcp_adv_win_scale 保持一致（默认 1 时 WIN_PERCENT=50；设为 2 时为 75）
+    local TCP_ADV_WIN_SCALE=1
     local WIN_PERCENT=$((100 - (100 / (1 << TCP_ADV_WIN_SCALE))))
 
     local socket_max_mb=$((EXPECTED_MAX_WINDOW_MB * 100 / WIN_PERCENT))
 
-    # 安全阀 1：预算不低于 16MB
-    [[ $socket_max_mb -lt 16 ]] && socket_max_mb=16
-
-    # 安全阀 2：预算 ≤ tcp_mem[1] 的 1/4
+    # 安全阀 1：预算 <= tcp_mem[1] 的 1/4（防止单条连接耗尽全局 TCP 压力水位）
     local tcp_mid_mb=$((tcpMid * page_size_kb / 1024))
     local quarter_mid_mb=$((tcp_mid_mb / 4))
     [[ $socket_max_mb -gt $quarter_mid_mb ]] && socket_max_mb=$quarter_mid_mb
 
-    # 安全阀 3：绝对封顶 512MB
-    [[ $socket_max_mb -gt 512 ]] && socket_max_mb=512
+    # 安全阀 2：绝对保底 8MB（兼容 512MB 小机）与绝对封顶 256MB
+    [[ $socket_max_mb -lt 8 ]] && socket_max_mb=8
+    [[ $socket_max_mb -gt 256 ]] && socket_max_mb=256
 
     local socket_max_bytes=$((socket_max_mb * 1024 * 1024))
 
+    updateSysctlParam "net.ipv4.tcp_adv_win_scale" "${TCP_ADV_WIN_SCALE}"
     updateSysctlParam "net.ipv4.tcp_rmem" "8192 262144 ${socket_max_bytes}"
     updateSysctlParam "net.ipv4.tcp_wmem" "4096 262144 ${socket_max_bytes}"
     updateSysctlParam "net.core.rmem_default" "262144"
     updateSysctlParam "net.core.wmem_default" "262144"
 
     # ================================================================
-    # 3) UDP 缓冲区：服务 XHTTP H3 / QUIC，至少 8MB
+    # 3) UDP 缓冲区：服务 XHTTP H3 / QUIC，保底 8MB
     # ================================================================
     local UDP_BUF_BYTES=$((8 * 1024 * 1024))
     [[ $socket_max_bytes -gt $UDP_BUF_BYTES ]] && UDP_BUF_BYTES=$socket_max_bytes
@@ -420,19 +426,26 @@ net_mem() {
     updateSysctlParam "net.core.wmem_max" "${UDP_BUF_BYTES}"
 
     # ================================================================
-    # 4) conntrack / TIME_WAIT / 孤儿
+    # 4) conntrack / 哈希桶 / TIME_WAIT / 孤儿连接
     # ================================================================
     local conntrackMax=$((sizeMb * 1024 * 1024 / 16384 / 2))
-    [[ $conntrackMax -lt 262144 ]] && conntrackMax=262144
+    # 小内存(<=1G)下限放宽至 65536，避免 conntrack 自身吃掉近 100MB 不可回收内存
+    local min_ct=262144
+    [ "$sizeMb" -le 1024 ] && min_ct=65536
+    [[ $conntrackMax -lt $min_ct ]] && conntrackMax=$min_ct
     [[ $conntrackMax -gt 4194304 ]] && conntrackMax=4194304
     updateSysctlParam "net.netfilter.nf_conntrack_max" "${conntrackMax}"
 
+    # 同步设置哈希桶数量 = conntrackMax / 4，保证 O(1) 查找效率
+    local conntrackBuckets=$((conntrackMax / 4))
+    updateSysctlParam "net.netfilter.nf_conntrack_buckets" "${conntrackBuckets}"
+
     local tw_buckets=$((conntrackMax / 2))
-    [[ $tw_buckets -lt 262144 ]] && tw_buckets=262144
+    [[ $tw_buckets -lt 65536 ]] && tw_buckets=65536
     updateSysctlParam "net.ipv4.tcp_max_tw_buckets" "${tw_buckets}"
 
     local max_orphans=$((conntrackMax / 10))
-    [[ $max_orphans -lt 65536 ]] && max_orphans=65536
+    [[ $max_orphans -lt 32768 ]] && max_orphans=32768
     updateSysctlParam "net.ipv4.tcp_max_orphans" "${max_orphans}"
 
     local somaxconn
@@ -445,10 +458,10 @@ net_mem() {
     fi
     updateSysctlParam "net.core.somaxconn" "${somaxconn}"
 
-    # 半连接队列 = 全连接队列 × 1.5，保底 65535，封顶 131072
+    # 半连接队列 = 全连接队列 × 1.5，保底 65535，封顶 524288（避免大内存下倒挂小于 somaxconn）
     local syn_backlog=$((somaxconn * 3 / 2))
     [[ $syn_backlog -lt 65535 ]] && syn_backlog=65535
-    [[ $syn_backlog -gt 131072 ]] && syn_backlog=131072
+    [[ $syn_backlog -gt 524288 ]] && syn_backlog=524288
     updateSysctlParam "net.ipv4.tcp_max_syn_backlog" "${syn_backlog}"
 
     local netdev_backlog=$((10000 * cpu_cores))
