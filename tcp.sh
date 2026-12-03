@@ -4,7 +4,7 @@
 # set -euo pipefail
 
 version="1.2.11"
-version_test="302"
+version_test="303"
 
 # ==================== 颜色定义 ====================
 RED='\033[31m'
