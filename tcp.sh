@@ -4,7 +4,7 @@
 # set -euo pipefail
 
 version="1.2.11"
-version_test="299"
+version_test="300"
 
 # ==================== 颜色定义 ====================
 RED='\033[31m'
@@ -412,7 +412,7 @@ net_mem() {
 
     updateSysctlParam "net.ipv4.tcp_adv_win_scale" "${TCP_ADV_WIN_SCALE}"
     updateSysctlParam "net.ipv4.tcp_rmem" "8192 262144 ${socket_max_bytes}"
-    updateSysctlParam "net.ipv4.tcp_wmem" "4096 262144 ${socket_max_bytes}"
+    updateSysctlParam "net.ipv4.tcp_wmem" "4096 16384 ${socket_max_bytes}"
     updateSysctlParam "net.core.rmem_default" "262144"
     updateSysctlParam "net.core.wmem_default" "262144"
 
