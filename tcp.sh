@@ -4,7 +4,7 @@
 # set -euo pipefail
 
 version="1.2.11"
-version_test="300"
+version_test="301"
 
 # ==================== 颜色定义 ====================
 RED='\033[31m'
@@ -367,17 +367,26 @@ net_mem() {
     # ================================================================
     local limit=$((total_pages / 16))
     [[ $limit -lt 256 ]] && limit=256
-    local tcpLow=$((limit * 3 / 4))
-    local tcpMid=$limit
-    local tcpHigh=$((tcpLow * 3 / 2))
-
+    local tcpLow=$((total_pages * 6 / 100))
+    local tcpMid=$((total_pages * 12 / 100))
+    local tcpHigh=$((total_pages * 18 / 100))
+    
+    # 最小保护
+    [[ $tcpLow  -lt 4096 ]]  && tcpLow=4096
+    [[ $tcpMid  -lt 8192 ]]  && tcpMid=8192
+    [[ $tcpHigh -lt 16384 ]] && tcpHigh=16384
+    
+    # 小内存额外收紧（防止 1G 机器过高）
     if [ "$sizeMb" -le 1024 ]; then
+        tcpLow=$((tcpLow * 3 / 4))
+        tcpMid=$((tcpMid * 3 / 4))
         tcpHigh=$((tcpHigh * 2 / 3))
-        [[ $tcpHigh -lt $tcpMid ]] && tcpHigh=$((tcpMid + 1024))
-    elif [ "$sizeMb" -le 2048 ]; then
-        tcpHigh=$((tcpHigh * 5 / 6))
     fi
-
+    
+    # 强制保证顺序正确
+    [[ $tcpMid  -le \( tcpLow  ]] && tcpMid= \)((tcpLow + 4096))
+    [[ $tcpHigh -le \( tcpMid  ]] && tcpHigh= \)((tcpMid + 8192))
+    
     updateSysctlParam "net.ipv4.tcp_mem" "${tcpLow} ${tcpMid} ${tcpHigh}"
     updateSysctlParam "net.ipv4.udp_mem" "${tcpLow} ${tcpMid} ${tcpHigh}"
 
