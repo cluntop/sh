@@ -4,7 +4,7 @@
 # set -euo pipefail
 
 version="1.2.11"
-version_test="301"
+version_test="302"
 
 # ==================== 颜色定义 ====================
 RED='\033[31m'
@@ -393,30 +393,33 @@ net_mem() {
     # ================================================================
     # 2) 单连接 TCP 窗口：按内存阶梯设定目标 BDP 窗口（解决 12MB 死锁问题）
     # ================================================================
+    # ================================================================
     local EXPECTED_MAX_WINDOW_MB
     if [ "$sizeMb" -ge 8192 ]; then
-        EXPECTED_MAX_WINDOW_MB=96    # 8G+ 内存：支撑 1Gbps @ 750ms+ 长肥管道
+        EXPECTED_MAX_WINDOW_MB=64
     elif [ "$sizeMb" -ge 2048 ]; then
-        EXPECTED_MAX_WINDOW_MB=48    # 2G~8G 内存：支撑 1Gbps @ 380ms
+        EXPECTED_MAX_WINDOW_MB=32
+    elif [ "$sizeMb" -ge 1024 ]; then
+        EXPECTED_MAX_WINDOW_MB=12
     else
-        EXPECTED_MAX_WINDOW_MB=12    # <=1G 小内存：防止单连接吃光内存
+        EXPECTED_MAX_WINDOW_MB=8
     fi
-
-    # 需与外部 sysctl 的 net.ipv4.tcp_adv_win_scale 保持一致（默认 1 时 WIN_PERCENT=50；设为 2 时为 75）
-    local TCP_ADV_WIN_SCALE=1
-    local WIN_PERCENT=$((100 - (100 / (1 << TCP_ADV_WIN_SCALE))))
-
-    local socket_max_mb=$((EXPECTED_MAX_WINDOW_MB * 100 / WIN_PERCENT))
-
-    # 安全阀 1：预算 <= tcp_mem[1] 的 1/4（防止单条连接耗尽全局 TCP 压力水位）
+    
+    # 使用 -2
+    local TCP_ADV_WIN_SCALE=-2
+    
+    # -2 时窗口只占 1/4，所以缓冲区需要是目标窗口的 4 倍
+    local socket_max_mb=$((EXPECTED_MAX_WINDOW_MB * 4))
+    
+    # 安全阀：不超过 tcp_mem mid 的 1/4
     local tcp_mid_mb=$((tcpMid * page_size_kb / 1024))
     local quarter_mid_mb=$((tcp_mid_mb / 4))
     [[ $socket_max_mb -gt $quarter_mid_mb ]] && socket_max_mb=$quarter_mid_mb
-
-    # 安全阀 2：绝对保底 8MB（兼容 512MB 小机）与绝对封顶 256MB
-    [[ $socket_max_mb -lt 8 ]] && socket_max_mb=8
-    [[ $socket_max_mb -gt 256 ]] && socket_max_mb=256
-
+    
+    # 绝对限制
+    [[ $socket_max_mb -lt 8 ]]  && socket_max_mb=8
+    [[ $socket_max_mb -gt 128 ]] && socket_max_mb=128
+    
     local socket_max_bytes=$((socket_max_mb * 1024 * 1024))
 
     updateSysctlParam "net.ipv4.tcp_adv_win_scale" "${TCP_ADV_WIN_SCALE}"
