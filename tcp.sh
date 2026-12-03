@@ -4,7 +4,7 @@
 # set -euo pipefail
 
 version="1.2.11"
-version_test="303"
+version_test="304"
 
 # ==================== 颜色定义 ====================
 RED='\033[31m'
@@ -384,8 +384,8 @@ net_mem() {
     fi
     
     # 强制保证顺序正确
-    [[ $tcpMid  -le \( tcpLow  ]] && tcpMid= \)((tcpLow + 4096))
-    [[ $tcpHigh -le \( tcpMid  ]] && tcpHigh= \)((tcpMid + 8192))
+    [[ $tcpMid  -le $tcpLow  ]] && tcpMid=$((tcpLow + 4096))
+    [[ $tcpHigh -le $tcpMid  ]] && tcpHigh=$((tcpMid + 8192))
     
     updateSysctlParam "net.ipv4.tcp_mem" "${tcpLow} ${tcpMid} ${tcpHigh}"
     updateSysctlParam "net.ipv4.udp_mem" "${tcpLow} ${tcpMid} ${tcpHigh}"
