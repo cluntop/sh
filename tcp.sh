@@ -4,7 +4,7 @@
 # set -euo pipefail
 
 version="1.2.11"
-version_test="304"
+version_test="305"
 
 # ==================== 颜色定义 ====================
 RED='\033[31m'
@@ -71,7 +71,7 @@ case "$OS" in
 esac
 
 # ==================== 依赖检查 ====================
-for cmd in curl wget ethtool ip awk sysctl; do
+for cmd in curl wget ip awk sysctl; do
     if ! command -v "$cmd" &> /dev/null; then
         warn "缺少命令: $cmd，尝试安装..."
         $PKG_INSTALL "$cmd" 2>/dev/null || true
@@ -89,9 +89,9 @@ sysctl_conf="/etc/sysctl.conf"
 sysctl_url="https://raw.githubusercontent.com/cluntop/sh/main/conf.d/sysctl.conf"
 
 # ==================== 脚本别名安装 ====================
-sed -i '/^alias tcp=/d' ~/.bashrc > /dev/null 2>&1
-sed -i '/^alias tcp=/d' ~/.profile > /dev/null 2>&1
-sed -i '/^alias tcp=/d' ~/.bash_profile > /dev/null 2>&1
+# sed -i '/^alias tcp=/d' ~/.bashrc > /dev/null 2>&1
+# sed -i '/^alias tcp=/d' ~/.profile > /dev/null 2>&1
+# sed -i '/^alias tcp=/d' ~/.bash_profile > /dev/null 2>&1
 
 if [[ -f "$0" && "$0" != /bin/bash && "$0" != /bin/sh && "$0" != /usr/bin/bash ]]; then
     cp -f "$0" ~/clun_tcp.sh >/dev/null 2>&1
@@ -234,7 +234,7 @@ update_script() {
 
 # ==================== 系统限制优化 ====================
 Install_limits() {
-cat >> /etc/security/limits.conf <<EOF
+    cat >> /etc/security/limits.conf <<EOF
 * hard memlock unlimited
 * soft memlock unlimited
 * hard nproc 1048576
@@ -256,7 +256,6 @@ EOF
             echo "session required pam_limits.so" >> /etc/pam.d/common-session-noninteractive
         fi
     fi
-    info "limits.conf 已配置"
 }
 
 # ==================== 系统服务优化 ====================
@@ -309,8 +308,8 @@ Install_systemd() {
         done
     fi
 
-  sudo rmmod authencesn 2>/dev/null
-  sudo rmmod algif_aead 2>/dev/null
+    sudo rmmod authencesn 2>/dev/null
+    sudo rmmod algif_aead 2>/dev/null
 }
 
 # Fallback helper if updateSysctlParam is not defined in external scope
@@ -425,8 +424,8 @@ net_mem() {
     updateSysctlParam "net.ipv4.tcp_adv_win_scale" "${TCP_ADV_WIN_SCALE}"
     updateSysctlParam "net.ipv4.tcp_rmem" "8192 262144 ${socket_max_bytes}"
     updateSysctlParam "net.ipv4.tcp_wmem" "4096 16384 ${socket_max_bytes}"
-    updateSysctlParam "net.core.rmem_default" "262144"
-    updateSysctlParam "net.core.wmem_default" "262144"
+    # updateSysctlParam "net.core.rmem_default" "262144"
+    # updateSysctlParam "net.core.wmem_default" "262144"
 
     # ================================================================
     # 3) UDP 缓冲区：服务 XHTTP H3 / QUIC，保底 8MB
@@ -691,108 +690,111 @@ clear_all_caches() {
 # ==================== Sysctl 配置应用 ====================
 sysctl_p() {
 
-  net_mem
+    net_mem
 
-  sysctl -p >/dev/null 2>&1
-  sysctl --system >/dev/null 2>&1
-  sysctl -w net.ipv4.route.flush=1 >/dev/null 2>&1
-  sysctl -w net.ipv6.route.flush=1 >/dev/null 2>&1
-  # ip route flush cache >/dev/null 2>&1
-
-  resolvectl flush-caches 2>/dev/null || true
-  systemctl restart nscd 2>/dev/null || service nscd restart 2>/dev/null || true
-  # ip neigh flush all 2>/dev/null || true
-  nscd -i hosts 2>/dev/null || true
-
-  modprobe nf_conntrack 2>/dev/null || true
-  MAX_CONN=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || sysctl -n net.nf_conntrack_max 2>/dev/null)
-  if [[ -n "$MAX_CONN" ]]; then
-      HASHSIZE=$((MAX_CONN / 4))
-      [[ -w /sys/module/nf_conntrack/parameters/hashsize ]] && echo "$HASHSIZE" > /sys/module/nf_conntrack/parameters/hashsize
-  fi
-
-  sysctl -w net.core.rps_sock_flow_entries=32768 >/dev/null 2>&1
-
-  # === 修改：设置路由窗口，仅运行时，不持久化 ===
-  route_set_initcwnd 32
-
+    sysctl -p >/dev/null 2>&1
+    sysctl --system >/dev/null 2>&1
+    ip route flush cache >/dev/null 2>&1
+  
+    if command -v resolvectl >/dev/null 2>&1; then
+        resolvectl flush-caches >/dev/null 2>&1 || true
+    fi
+    
+    if systemctl is-active --quiet nscd 2>/dev/null; then
+        nscd -i hosts >/dev/null 2>&1 || true
+    fi
+  
+    modprobe nf_conntrack 2>/dev/null || true
+    MAX_CONN=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || sysctl -n net.nf_conntrack_max 2>/dev/null)
+    if [[ -n "$MAX_CONN" ]]; then
+        HASHSIZE=$((MAX_CONN / 4))
+        [[ -w /sys/module/nf_conntrack/parameters/hashsize ]] && echo "$HASHSIZE" > /sys/module/nf_conntrack/parameters/hashsize
+    fi
+  
+    # sysctl -w net.core.rps_sock_flow_entries=32768 >/dev/null 2>&1
+  
+    route_set_initcwnd 32
 }
 
 # ==================== BBR 内核安装 ====================
 Install_bbr() {
-wget -O tcpx.sh "https://github.com/ylx2016/Linux-NetSpeed/raw/master/tcpx.sh" && chmod +x tcpx.sh && ./tcpx.sh
+    wget -O tcpx.sh "https://github.com/ylx2016/Linux-NetSpeed/raw/master/tcpx.sh" && chmod +x tcpx.sh && ./tcpx.sh
 }
 
 # ==================== 第三方脚本工具 ====================
 kejilion_sh() {
-curl -s -O https://raw.githubusercontent.com/kejilion/sh/main/kejilion.sh && chmod +x kejilion.sh && ./kejilion.sh
+    curl -s -O https://raw.githubusercontent.com/kejilion/sh/main/kejilion.sh && chmod +x kejilion.sh && ./kejilion.sh
 }
 
 joey_install() {
-bash <(curl -l -s https://raw.githubusercontent.com/byJoey/Actions-bbr-v3/refs/heads/main/install.sh)
+    bash <(curl -l -s https://raw.githubusercontent.com/byJoey/Actions-bbr-v3/refs/heads/main/install.sh)
 }
 
 radical_sh() {
-bash <(curl -Ls https://raw.githubusercontent.com/Shellgate/tcp_optimization_bbr/main/bbr.sh)
+    bash <(curl -Ls https://raw.githubusercontent.com/Shellgate/tcp_optimization_bbr/main/bbr.sh)
 }
 
 up_cloudflared() {
-curl --location --output cloudflared.deb "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$(dpkg --print-architecture).deb" && sudo dpkg -i cloudflared.deb && sudo systemctl restart cloudflared.service
+    curl --location --output cloudflared.deb "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$(dpkg --print-architecture).deb" && sudo dpkg -i cloudflared.deb && sudo systemctl restart cloudflared.service
+}
+
+tcpfit_sh() {
+    bash <(curl -fsSL https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh)
 }
 
 # ==================== 全部优化安装 ====================
 Install_All() {
-Install_limits; Install_systemd; Install_sysctl;
+    Install_limits; Install_systemd; Install_sysctl;
 }
 
 # ==================== 内核参数配置 ====================
 Install_sysctl() {
 
-[[ -f "$backup_bak" ]] && rm -f "$backup_bak"
-cp "$sysctl_conf" "$backup_bak"
-echo -e "${GREEN}✓ 备份已保存至 $backup_bak${RESET}"
-
-curl -sf -o "$tmp_new" "$sysctl_url"
-
-if [[ $? -ne 0 ]]; then
-    echo -e "${RED}✗ 下载配置文件失败.${RESET}"
-    exit 1
-fi
-
-cp "$tmp_new" "$sysctl_conf"
-echo -e "${GREEN}✓ 配置已应用.${RESET}"
-
-file_sysctl="/etc/sysctl.d/99-sysctl.conf"
-if [ -L "$file_sysctl" ]; then
-    mv -f "$file_sysctl" "${file_sysctl}.bak"
-elif [ -f "$file_sysctl" ]; then
-    mv -f "$file_sysctl" "${file_sysctl}.bak"
-fi
-
-ln -sf /etc/sysctl.conf /etc/sysctl.d/99-sysctl.conf
-
-ip tcp_metrics flush all > /dev/null 2>&1
-
-sysctl_p
-
-echo -e "${BLUE}→ 应用变更:${RESET}"
-diff_output=$(diff -u "$backup_bak" "$sysctl_conf")
-if [[ -z "$diff_output" ]]; then
-    echo -e "${GRAY}(没有显示更新)${RESET}"
-else
-    while IFS= read -r line; do
-        if [[ "$line" =~ ^\+ && ! "$line" =~ ^\+\+ ]]; then
-            echo -e "${GREEN}$line${RESET}"
-        elif [[ "$line" =~ ^\- && ! "$line" =~ ^\-\- ]]; then
-            echo -e "${RED}$line${RESET}"
-        else
-            echo -e "${WHITE}$line${RESET}"
-        fi
-    done <<< "$diff_output"
-fi
-
-read -p "→ 现在重启系统吗? [y/N]: " confirm
-[[ "$confirm" =~ ^[Yy]$ ]] && reboot
+    [[ -f "$backup_bak" ]] && rm -f "$backup_bak"
+    cp "$sysctl_conf" "$backup_bak"
+    echo -e "${GREEN}✓ 备份已保存至 $backup_bak${RESET}"
+    
+    curl -sf -o "$tmp_new" "$sysctl_url"
+    
+    if [[ $? -ne 0 ]]; then
+        echo -e "${RED}✗ 下载配置文件失败.${RESET}"
+        exit 1
+    fi
+    
+    cp "$tmp_new" "$sysctl_conf"
+    echo -e "${GREEN}✓ 配置已应用.${RESET}"
+    
+    file_sysctl="/etc/sysctl.d/99-sysctl.conf"
+    if [ -L "$file_sysctl" ]; then
+        mv -f "$file_sysctl" "${file_sysctl}.bak"
+    elif [ -f "$file_sysctl" ]; then
+        mv -f "$file_sysctl" "${file_sysctl}.bak"
+    fi
+    
+    [ -e /etc/sysctl.d/99-sysctl.conf ] || [ -L /etc/sysctl.d/99-sysctl.conf ] || ln -s /etc/sysctl.conf /etc/sysctl.d/99-sysctl.conf || true
+    
+    # ip tcp_metrics flush all > /dev/null 2>&1
+    
+    sysctl_p
+    
+    echo -e "${BLUE}→ 应用变更:${RESET}"
+    diff_output=$(diff -u "$backup_bak" "$sysctl_conf")
+    if [[ -z "$diff_output" ]]; then
+        echo -e "${GRAY}(没有显示更新)${RESET}"
+    else
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^\+ && ! "$line" =~ ^\+\+ ]]; then
+                echo -e "${GREEN}$line${RESET}"
+            elif [[ "$line" =~ ^\- && ! "$line" =~ ^\-\- ]]; then
+                echo -e "${RED}$line${RESET}"
+            else
+                echo -e "${WHITE}$line${RESET}"
+            fi
+        done <<< "$diff_output"
+    fi
+    
+    read -p "→ 现在重启系统吗? [y/N]: " confirm
+    [[ "$confirm" =~ ^[Yy]$ ]] && reboot
 }
 
 # ==================== conf.d/test 配置选择与应用 ====================
@@ -880,9 +882,10 @@ sysctl_select() {
         elif [ -f "$file_sysctl" ]; then
             mv -f "$file_sysctl" "${file_sysctl}.bak"
         fi
-        ln -sf /etc/sysctl.conf /etc/sysctl.d/99-sysctl.conf
+        
+        [ -e /etc/sysctl.d/99-sysctl.conf ] || [ -L /etc/sysctl.d/99-sysctl.conf ] || ln -s /etc/sysctl.conf /etc/sysctl.d/99-sysctl.conf || true
 
-        ip tcp_metrics flush all > /dev/null 2>&1
+        # ip tcp_metrics flush all > /dev/null 2>&1
 
         sysctl_p
 
@@ -961,12 +964,12 @@ cleaning_trash() {
 
 # ==================== 命令帮助信息 ====================
 tcp_info() {
-echo "---"
-echo "以下是命令参考用例："
-echo "启动脚本 tcp"
-echo "优化内核 tcp tcp"
-echo "优化内核任务 tcp sys"
-echo "选择内核配置 tcp conf"
+    echo "---"
+    echo "以下是命令参考用例："
+    echo "启动脚本 tcp"
+    echo "优化内核 tcp tcp"
+    echo "优化内核任务 tcp sys"
+    echo "选择内核配置 tcp conf"
 }
 
 # ==================== 主菜单 ====================
@@ -990,35 +993,35 @@ while true; do
     echo "17. sysctl 重新加载优化 "
     echo "18. 更新 cloudflared "
     echo "19. TCP 调优 20. 清理全部缓存"
-    echo "00. 科技 Lion 脚本工具箱"
+    echo "99. 科技 Lion 脚本工具箱"
     echo "---"
-    echo "q. 退出脚本 0. 更新脚本"
+    echo "00. 更新脚本 0. 退出脚本"
 
     read -e -p "请输入你的选择: " choice
 
     case $choice in
-      1) Install_All ; clear ; exit ;;
-      2) Install_limits ; clear ; exit ;;
-      3) Install_systemd ; clear ; exit ;;
-      4) Install_sysctl ; clear ; exit ;;
-      5) sysctl_select ; clear ; exit ;;
-      7) cleaning_trash ; clear ; exit ;;
-      8) tcp_info ; clear ; exit ;;
-      9) Install_bbr ; clear ; exit ;;
-      10) radical_sh ; clear ; exit ;;
-      11)  clear ; exit ;;
-      12) joey_install ; clear ; exit ;;
-      13) lost_packet ; clear ; exit ;;
-      14) check_buffer ; clear ; exit ;;
-      15) check_settings ; clear ; exit ;;
+      1) Install_All ; break_end ;;
+      2) Install_limits ; break_end ;;
+      3) Install_systemd ; break_end ;;
+      4) Install_sysctl ; break_end ;;
+      5) sysctl_select ; break_end ;;
+      7) cleaning_trash ; break_end ;;
+      8) tcp_info ; break_end ;;
+      9) Install_bbr ; break_end ;;
+      10) radical_sh ; break_end ;;
+      11)  break_end ;;
+      12) joey_install ; break_end ;;
+      13) lost_packet ; break_end ;;
+      14) check_buffer ; break_end ;;
+      15) check_settings ; break_end ;;
       16) systemd_journald_optimize ;;
-      17) sysctl_p ; clear ; exit ;;
-      18) up_cloudflared ; clear ; exit ;;
-      19) bash <(curl -fsSL https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh) ;;
-      20) clear_all_caches ; clear ; exit ;;
-      00) kejilion_sh ; clear ; exit ;;
-      0) update_script ; clear ; exit ;;
-      q) clear ; exit ;;
+      17) sysctl_p ; break_end ;;
+      18) up_cloudflared ; break_end ;;
+      19) tcpfit_sh ; break_end ;;
+      20) clear_all_caches ; break_end ;;
+      99) kejilion_sh ; break_end ;;
+      00) update_script ; clear ; exit ;;
+      0) clear ; exit ;;
       *) echo "无效的输入!" ;;
     esac
     echo
