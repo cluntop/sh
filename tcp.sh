@@ -4,7 +4,7 @@
 # set -euo pipefail
 
 version="1.2.11"
-version_test="305"
+version_test="306"
 
 # ==================== 颜色定义 ====================
 RED='\033[31m'
@@ -421,9 +421,9 @@ net_mem() {
     
     local socket_max_bytes=$((socket_max_mb * 1024 * 1024))
 
-    updateSysctlParam "net.ipv4.tcp_adv_win_scale" "${TCP_ADV_WIN_SCALE}"
-    updateSysctlParam "net.ipv4.tcp_rmem" "8192 262144 ${socket_max_bytes}"
-    updateSysctlParam "net.ipv4.tcp_wmem" "4096 16384 ${socket_max_bytes}"
+    # updateSysctlParam "net.ipv4.tcp_adv_win_scale" "${TCP_ADV_WIN_SCALE}"
+    # updateSysctlParam "net.ipv4.tcp_rmem" "8192 262144 ${socket_max_bytes}"
+    # updateSysctlParam "net.ipv4.tcp_wmem" "4096 16384 ${socket_max_bytes}"
     # updateSysctlParam "net.core.rmem_default" "262144"
     # updateSysctlParam "net.core.wmem_default" "262144"
 
@@ -433,8 +433,8 @@ net_mem() {
     local UDP_BUF_BYTES=$((8 * 1024 * 1024))
     [[ $socket_max_bytes -gt $UDP_BUF_BYTES ]] && UDP_BUF_BYTES=$socket_max_bytes
 
-    updateSysctlParam "net.core.rmem_max" "${UDP_BUF_BYTES}"
-    updateSysctlParam "net.core.wmem_max" "${UDP_BUF_BYTES}"
+    # updateSysctlParam "net.core.rmem_max" "${UDP_BUF_BYTES}"
+    # updateSysctlParam "net.core.wmem_max" "${UDP_BUF_BYTES}"
 
     # ================================================================
     # 4) conntrack / 哈希桶 / TIME_WAIT / 孤儿连接
@@ -1000,7 +1000,7 @@ while true; do
     read -e -p "请输入你的选择: " choice
 
     case $choice in
-      1) Install_All ; break_end ;;
+      1) Install_All ; clear ; exit ;;
       2) Install_limits ; break_end ;;
       3) Install_systemd ; break_end ;;
       4) Install_sysctl ; break_end ;;
@@ -1016,7 +1016,7 @@ while true; do
       15) check_settings ; break_end ;;
       16) systemd_journald_optimize ;;
       17) sysctl_p ; break_end ;;
-      18) up_cloudflared ; break_end ;;
+      18) up_cloudflared ; clear ; exit ;;
       19) tcpfit_sh ; break_end ;;
       20) clear_all_caches ; break_end ;;
       99) kejilion_sh ; break_end ;;
