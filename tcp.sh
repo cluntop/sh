@@ -4,7 +4,7 @@
 # set -euo pipefail
 
 version="1.2.11"
-version_test="306"
+version_test="307"
 
 # ==================== 颜色定义 ====================
 RED='\033[31m'
@@ -369,23 +369,23 @@ net_mem() {
     local tcpLow=$((total_pages * 6 / 100))
     local tcpMid=$((total_pages * 12 / 100))
     local tcpHigh=$((total_pages * 18 / 100))
-    
+
     # 最小保护
     [[ $tcpLow  -lt 4096 ]]  && tcpLow=4096
     [[ $tcpMid  -lt 8192 ]]  && tcpMid=8192
     [[ $tcpHigh -lt 16384 ]] && tcpHigh=16384
-    
+
     # 小内存额外收紧（防止 1G 机器过高）
     if [ "$sizeMb" -le 1024 ]; then
         tcpLow=$((tcpLow * 3 / 4))
         tcpMid=$((tcpMid * 3 / 4))
         tcpHigh=$((tcpHigh * 2 / 3))
     fi
-    
+
     # 强制保证顺序正确
     [[ $tcpMid  -le $tcpLow  ]] && tcpMid=$((tcpLow + 4096))
     [[ $tcpHigh -le $tcpMid  ]] && tcpHigh=$((tcpMid + 8192))
-    
+
     updateSysctlParam "net.ipv4.tcp_mem" "${tcpLow} ${tcpMid} ${tcpHigh}"
     updateSysctlParam "net.ipv4.udp_mem" "${tcpLow} ${tcpMid} ${tcpHigh}"
 
@@ -403,22 +403,22 @@ net_mem() {
     else
         EXPECTED_MAX_WINDOW_MB=8
     fi
-    
+
     # 使用 -2
     local TCP_ADV_WIN_SCALE=-2
-    
+
     # -2 时窗口只占 1/4，所以缓冲区需要是目标窗口的 4 倍
     local socket_max_mb=$((EXPECTED_MAX_WINDOW_MB * 4))
-    
+
     # 安全阀：不超过 tcp_mem mid 的 1/4
     local tcp_mid_mb=$((tcpMid * page_size_kb / 1024))
     local quarter_mid_mb=$((tcp_mid_mb / 4))
     [[ $socket_max_mb -gt $quarter_mid_mb ]] && socket_max_mb=$quarter_mid_mb
-    
+
     # 绝对限制
     [[ $socket_max_mb -lt 8 ]]  && socket_max_mb=8
     [[ $socket_max_mb -gt 128 ]] && socket_max_mb=128
-    
+
     local socket_max_bytes=$((socket_max_mb * 1024 * 1024))
 
     # updateSysctlParam "net.ipv4.tcp_adv_win_scale" "${TCP_ADV_WIN_SCALE}"
@@ -597,92 +597,179 @@ route_set_initcwnd() {
 # ==================== 全部缓存清理 ====================
 # 覆盖：TCP 指标 → 路由缓存 → ARP/NDP → DNS → conntrack → 页面缓存
 # 顺序有讲究：先清协议栈层，再清系统层，最后才动 conntrack（会断连）
+# 用法：clear_all_caches [-y|--yes]   自动确认危险操作
 clear_all_caches() {
+    local auto_yes=0
+    case "${1:-}" in
+        -y|--yes|--auto) auto_yes=1 ;;
+    esac
+
+    # ---- 交互确认（支持 -y 自动确认）----
+    _confirm() {
+        local prompt="$1" def="${2:-n}" reply
+        if (( auto_yes )); then
+            echo -e "${prompt} ${GRAY}[自动确认: 是]${RESET}"
+            return 0
+        fi
+        if [[ "$def" == "y" ]]; then
+            read -e -r -p "$prompt [Y/n]: " reply
+            [[ -z "$reply" || "$reply" =~ ^[Yy]$ ]]
+        else
+            read -e -r -p "$prompt [y/N]: " reply
+            [[ "$reply" =~ ^[Yy]$ ]]
+        fi
+    }
+
+    # ---- 统一超时包装，避免命令卡死 ----
+    _to() {
+        local secs="$1"; shift
+        if command -v timeout >/dev/null 2>&1; then
+            timeout "$secs" "$@"
+        else
+            "$@"
+        fi
+    }
+
+    local ok=0 skp=0 fail=0
+    _ok() { info "$1"; ok=$((ok+1)); }
+    _sk() { skip "$1"; skp=$((skp+1)); }
+    _fa() { warn "$1"; fail=$((fail+1)); }
+
     echo
     echo "  ─────────────────────────────────────────────"
     echo "  清理缓存"
     echo "  ─────────────────────────────────────────────"
     echo
 
+    # ---- 0. 前置状态快照 ----
+    local mem_before=""
+    mem_before=$(awk '/^MemFree:/{print $2}' /proc/meminfo 2>/dev/null)
+
     # ---- 1. TCP 指标缓存 ----
-    if ip tcp_metrics flush all >/dev/null 2>&1; then
-        info "TCP 指标缓存 (ip tcp_metrics flush all)"
+    if _to 5 ip tcp_metrics flush all >/dev/null 2>&1; then
+        _ok "TCP 指标缓存 (ip tcp_metrics flush all)"
     else
-        skip "TCP 指标缓存 (ip tcp_metrics 不可用)"
+        _sk "TCP 指标缓存 (ip tcp_metrics 不可用)"
     fi
-    ip -6 tcp_metrics flush all >/dev/null 2>&1 && info "IPv6 TCP 指标缓存" || true
+    if _to 5 ip -6 tcp_metrics flush all >/dev/null 2>&1; then
+        _ok "IPv6 TCP 指标缓存"
+    else
+        _sk "IPv6 TCP 指标缓存 (不可用)"
+    fi
 
     # ---- 2. 路由缓存 ----
-    # 内核 3.6+ 已移除传统路由缓存，此命令在新内核上可能无实际效果，但无害
-    if ip route flush cache >/dev/null 2>&1; then
-        info "路由缓存 (ip route flush cache)"
+    if _to 5 ip route flush cache >/dev/null 2>&1; then
+        _ok "路由缓存 (ip route flush cache)"
     else
-        skip "路由缓存 (新内核可能不支持)"
+        _sk "路由缓存 (新内核可能不支持)"
     fi
-    ip -6 route flush cache >/dev/null 2>&1 && info "IPv6 路由缓存" || true
-
-    # ---- 3. ARP / NDP 邻居缓存 ----
-    if ip -s -s neigh flush all >/dev/null 2>&1; then
-        info "ARP / NDP 邻居缓存 (ip -s -s neigh flush all)"
-    else
-        skip "邻居缓存 (ip neigh 不可用)"
+    if _to 5 ip -6 route flush cache >/dev/null 2>&1; then
+        _ok "IPv6 路由缓存"
     fi
 
-    # ---- 4. DNS 缓存 ----
-    # systemd-resolved（现代 Ubuntu/Debian 默认）
+    # ---- 3. ARP / NDP 邻居缓存（安全模式：只清非活跃条目） ----
+    # 关键改进：绝不清理 REACHABLE / PERMANENT / NOARP / PROBE / DELAY
+    # 因为这些代表"正在使用中"，全部 flush 会短暂中断活跃连接
+    local neigh_cleared=0 dev addr state line
+    for fam in "-4" "-6"; do
+        while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            dev=$(awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$line")
+            addr=$(awk '{print $1}' <<<"$line")
+            state=$(awk '{print $NF}' <<<"$line")
+            [[ -z "$dev" || -z "$addr" || -z "$state" ]] && continue
+            case "$state" in
+                REACHABLE|PERMANENT|NOARP|PROBE|DELAY) continue ;;
+            esac
+            if _to 3 ip $fam neigh del "$addr" dev "$dev" >/dev/null 2>&1; then
+                neigh_cleared=$((neigh_cleared+1))
+            fi
+        done < <(ip $fam neigh show 2>/dev/null)
+    done
+    if (( neigh_cleared > 0 )); then
+        _ok "ARP/NDP 非活跃邻居缓存 (清理 ${neigh_cleared} 条，活跃条目保留)"
+    else
+        _sk "ARP/NDP 邻居缓存 (无需清理)"
+    fi
+
+    # ---- 4. DNS 缓存（覆盖主流实现） ----
+    local dns_ok=0
     if command -v resolvectl >/dev/null 2>&1; then
-        resolvectl flush-caches >/dev/null 2>&1 && info "systemd-resolved DNS 缓存 (resolvectl flush-caches)"
+        _to 5 resolvectl flush-caches >/dev/null 2>&1 \
+            && { _ok "systemd-resolved DNS 缓存 (resolvectl)"; dns_ok=1; }
     elif command -v systemd-resolve >/dev/null 2>&1; then
-        systemd-resolve --flush-caches >/dev/null 2>&1 && info "systemd-resolved DNS 缓存 (systemd-resolve)"
+        _to 5 systemd-resolve --flush-caches >/dev/null 2>&1 \
+            && { _ok "systemd-resolved DNS 缓存 (systemd-resolve)"; dns_ok=1; }
     fi
-    # nscd
     if command -v nscd >/dev/null 2>&1; then
-        nscd -i hosts >/dev/null 2>&1 && info "nscd hosts 缓存 (nscd -i hosts)"
+        _to 5 nscd -i hosts >/dev/null 2>&1 \
+            && { _ok "nscd hosts 缓存 (nscd -i hosts)"; dns_ok=1; }
     fi
-    # dnsmasq
     if systemctl is-active --quiet dnsmasq 2>/dev/null; then
-        pkill -HUP dnsmasq >/dev/null 2>&1 && info "dnsmasq DNS 缓存 (SIGHUP)"
+        _to 5 pkill -HUP dnsmasq >/dev/null 2>&1 \
+            && { _ok "dnsmasq DNS 缓存 (SIGHUP)"; dns_ok=1; }
     fi
-    # BIND
     if command -v rndc >/dev/null 2>&1 && systemctl is-active --quiet named 2>/dev/null; then
-        rndc flush >/dev/null 2>&1 && info "BIND DNS 缓存 (rndc flush)"
+        _to 5 rndc flush >/dev/null 2>&1 \
+            && { _ok "BIND DNS 缓存 (rndc flush)"; dns_ok=1; }
     fi
+    if command -v unbound-control >/dev/null 2>&1; then
+        _to 5 unbound-control flush_zone . >/dev/null 2>&1 \
+            && { _ok "Unbound DNS 缓存 (flush_zone)"; dns_ok=1; }
+    fi
+    (( dns_ok == 0 )) && _sk "DNS 缓存 (未发现可用的缓存服务)"
 
     # ---- 5. conntrack 连接跟踪表 ----
-    # 会中断所有已建立连接（包括 SSH），必须提醒
     echo
+    if [[ -r /proc/sys/net/netfilter/nf_conntrack_count ]]; then
+        info "当前 conntrack 条目数: $(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)"
+    fi
     warn "conntrack 清理会中断所有已建立的连接（包括 SSH）"
-    if confirm "  是否清理 conntrack 表？" n; then
+    if _confirm "  是否清理 conntrack 表？" n; then
         if command -v conntrack >/dev/null 2>&1; then
-            conntrack -F >/dev/null 2>&1 && info "conntrack 连接跟踪表 (conntrack -F)"
-        else
-            # 没有 conntrack 工具时，按状态清理 TIME_WAIT（较安全）
-            if [ -w /proc/sys/net/netfilter/nf_conntrack_count ]; then
-                skip "conntrack 工具未安装 (apt install conntrack)"
+            if _to 10 conntrack -F >/dev/null 2>&1; then
+                _ok "conntrack 连接跟踪表 (conntrack -F)"
             else
-                skip "nf_conntrack 未加载"
+                _fa "conntrack -F 执行失败"
             fi
+        else
+            _sk "conntrack 工具未安装 (可执行: apt install conntrack)"
         fi
     else
-        skip "conntrack 表 (按你的选择跳过)"
+        _sk "conntrack 表 (按你的选择跳过)"
     fi
 
     # ---- 6. 系统页面 / inode / dentry 缓存 ----
     echo
-    if confirm "  是否清理系统页面/inode 缓存？(drop_caches)" n; then
+    if _confirm "  是否清理系统页面/inode 缓存？(drop_caches)" n; then
+        local mem_avail
+        mem_avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
+        [[ -n "$mem_avail" ]] && info "清理前 MemAvailable: ${mem_avail} MB"
         sync
         if echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; then
-            info "页面 + dentry + inode 缓存 (drop_caches=3)"
+            _ok "页面 + dentry + inode 缓存 (drop_caches=3)"
         else
-            warn "drop_caches 写入失败（只读文件系统？）"
+            _fa "drop_caches 写入失败（只读文件系统或权限不足？）"
         fi
     else
-        skip "系统页面缓存 (按你的选择跳过)"
+        _sk "系统页面缓存 (按你的选择跳过)"
+    fi
+
+    # ---- 7. 汇总 ----
+    echo
+    if [[ -n "$mem_before" ]]; then
+        local mem_after sign=""
+        mem_after=$(awk '/^MemFree:/{print $2}' /proc/meminfo 2>/dev/null)
+        if [[ "$mem_after" =~ ^[0-9]+$ ]]; then
+            local delta=$(( (mem_after - mem_before) / 1024 ))
+            (( delta >= 0 )) && sign="+"
+            info "MemFree 变化: ${mem_before} → ${mem_after} KB (${sign}${delta} MB)"
+        fi
     fi
 
     echo
     echo "  ─────────────────────────────────────────────"
-    echo "  缓存清理完成"
+    echo "  缓存清理完成 (成功 ${ok} / 跳过 ${skp} / 失败 ${fail})"
     echo "  ─────────────────────────────────────────────"
     echo
 }
@@ -695,24 +782,24 @@ sysctl_p() {
     sysctl -p >/dev/null 2>&1
     sysctl --system >/dev/null 2>&1
     ip route flush cache >/dev/null 2>&1
-  
+
     if command -v resolvectl >/dev/null 2>&1; then
         resolvectl flush-caches >/dev/null 2>&1 || true
     fi
-    
+
     if systemctl is-active --quiet nscd 2>/dev/null; then
         nscd -i hosts >/dev/null 2>&1 || true
     fi
-  
+
     modprobe nf_conntrack 2>/dev/null || true
     MAX_CONN=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || sysctl -n net.nf_conntrack_max 2>/dev/null)
     if [[ -n "$MAX_CONN" ]]; then
         HASHSIZE=$((MAX_CONN / 4))
         [[ -w /sys/module/nf_conntrack/parameters/hashsize ]] && echo "$HASHSIZE" > /sys/module/nf_conntrack/parameters/hashsize
     fi
-  
+
     # sysctl -w net.core.rps_sock_flow_entries=32768 >/dev/null 2>&1
-  
+
     route_set_initcwnd 32
 }
 
@@ -753,30 +840,30 @@ Install_sysctl() {
     [[ -f "$backup_bak" ]] && rm -f "$backup_bak"
     cp "$sysctl_conf" "$backup_bak"
     echo -e "${GREEN}✓ 备份已保存至 $backup_bak${RESET}"
-    
+
     curl -sf -o "$tmp_new" "$sysctl_url"
-    
+
     if [[ $? -ne 0 ]]; then
         echo -e "${RED}✗ 下载配置文件失败.${RESET}"
         exit 1
     fi
-    
+
     cp "$tmp_new" "$sysctl_conf"
     echo -e "${GREEN}✓ 配置已应用.${RESET}"
-    
+
     file_sysctl="/etc/sysctl.d/99-sysctl.conf"
     if [ -L "$file_sysctl" ]; then
         mv -f "$file_sysctl" "${file_sysctl}.bak"
     elif [ -f "$file_sysctl" ]; then
         mv -f "$file_sysctl" "${file_sysctl}.bak"
     fi
-    
+
     [ -e /etc/sysctl.d/99-sysctl.conf ] || [ -L /etc/sysctl.d/99-sysctl.conf ] || ln -s /etc/sysctl.conf /etc/sysctl.d/99-sysctl.conf || true
-    
+
     # ip tcp_metrics flush all > /dev/null 2>&1
-    
+
     sysctl_p
-    
+
     echo -e "${BLUE}→ 应用变更:${RESET}"
     diff_output=$(diff -u "$backup_bak" "$sysctl_conf")
     if [[ -z "$diff_output" ]]; then
@@ -792,7 +879,7 @@ Install_sysctl() {
             fi
         done <<< "$diff_output"
     fi
-    
+
     read -p "→ 现在重启系统吗? [y/N]: " confirm
     [[ "$confirm" =~ ^[Yy]$ ]] && reboot
 }
@@ -882,7 +969,7 @@ sysctl_select() {
         elif [ -f "$file_sysctl" ]; then
             mv -f "$file_sysctl" "${file_sysctl}.bak"
         fi
-        
+
         [ -e /etc/sysctl.d/99-sysctl.conf ] || [ -L /etc/sysctl.d/99-sysctl.conf ] || ln -s /etc/sysctl.conf /etc/sysctl.d/99-sysctl.conf || true
 
         # ip tcp_metrics flush all > /dev/null 2>&1
