@@ -4,7 +4,7 @@
 # set -euo pipefail
 
 version="1.2.11"
-version_test="308"
+version_test="309"
 
 # ==================== 颜色定义 ====================
 RED='\033[31m'
@@ -398,7 +398,7 @@ net_mem() {
         EXPECTED_MAX_WINDOW_MB=8
     fi
 
-    local TCP_ADV_WIN_SCALE=-2
+    local TCP_ADV_WIN_SCALE=1
     # -2 时窗口只占缓冲区 1/4，因此缓冲区 = 目标窗口 × 4
     local socket_max_mb=$((EXPECTED_MAX_WINDOW_MB * 4))
 
