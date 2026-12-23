@@ -4,7 +4,7 @@
 # set -euo pipefail
 
 version="1.2.11"
-version_test="309"
+version_test="310"
 
 # ==================== 颜色定义 ====================
 RED='\033[31m'
@@ -358,12 +358,16 @@ net_mem() {
     cpu_cores=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
     [[ "$cpu_cores" -lt 1 ]] && cpu_cores=1
 
-    local page_size_kb=4
-    local total_pages=$((sizeMb * 1024 / page_size_kb))
+    # 页大小不再硬编码，读实际值（x86_64/arm64 通常 4096）
+    local page_size_kb
+    page_size_kb=$(( $(getconf PAGE_SIZE 2>/dev/null || echo 4096) / 1024 ))
+    [[ "$page_size_kb" -lt 1 ]] && page_size_kb=4
 
     # ================================================================
-    # 1) tcp_mem / udp_mem
+    # 1) tcp_mem：min/pressure/max，单位=页
+    #    内核默认按内存自动算，这里显式给档位以便小内存机器可控
     # ================================================================
+    local total_pages=$((sizeMb * 1024 / page_size_kb))
     local tcpLow=$((total_pages * 6 / 100))
     local tcpMid=$((total_pages * 12 / 100))
     local tcpHigh=$((total_pages * 18 / 100))
@@ -372,24 +376,41 @@ net_mem() {
     [[ $tcpMid  -lt 8192 ]]  && tcpMid=8192
     [[ $tcpHigh -lt 16384 ]] && tcpHigh=16384
 
+    # 小内存机器收紧
     if [ "$sizeMb" -le 1024 ]; then
         tcpLow=$((tcpLow * 3 / 4))
         tcpMid=$((tcpMid * 3 / 4))
         tcpHigh=$((tcpHigh * 2 / 3))
     fi
 
+    # 保证严格递增，避免内核拒绝
     [[ $tcpMid  -le $tcpLow  ]] && tcpMid=$((tcpLow + 4096))
     [[ $tcpHigh -le $tcpMid  ]] && tcpHigh=$((tcpMid + 8192))
 
     updateSysctlParam "net.ipv4.tcp_mem" "${tcpLow} ${tcpMid} ${tcpHigh}"
-    updateSysctlParam "net.ipv4.udp_mem" "${tcpLow} ${tcpMid} ${tcpHigh}"
 
     # ================================================================
-    # 2) 单连接缓冲区（适配 tcp_adv_win_scale = -2）
+    # 2) udp_mem：独立预算，取 TCP 的一半（XQUIC/H3 场景 UDP 缓冲远小于 TCP）
+    #    【修复】原脚本直接复用 tcp_mem 的值，导致两份预算叠加
+    # ================================================================
+    local udpLow=$((tcpLow / 2))
+    local udpMid=$((tcpMid / 2))
+    local udpHigh=$((tcpHigh / 2))
+    [[ $udpLow  -lt 1024 ]] && udpLow=1024
+    [[ $udpMid  -lt 2048 ]] && udpMid=2048
+    [[ $udpHigh -lt 4096 ]] && udpHigh=4096
+    [[ $udpMid  -le $udpLow  ]] && udpMid=$((udpLow + 1024))
+    [[ $udpHigh -le $udpMid  ]] && udpHigh=$((udpMid + 2048))
+    updateSysctlParam "net.ipv4.udp_mem" "${udpLow} ${udpMid} ${udpHigh}"
+
+    # ================================================================
+    # 3) 单连接缓冲区上限
+    #    【修复】去掉 tcp_adv_win_scale=-2 的 ×4 系数（该参数自 linux-6.6 废弃，
+    #    且原脚本并未真正设置它），直接以目标窗口作为缓冲区上限
     # ================================================================
     local EXPECTED_MAX_WINDOW_MB
     if [ "$sizeMb" -ge 8192 ]; then
-        EXPECTED_MAX_WINDOW_MB=64
+        EXPECTED_MAX_WINDOW_MB=64      # BDP: 1Gbps × 200ms ≈ 25MB，留余量
     elif [ "$sizeMb" -ge 2048 ]; then
         EXPECTED_MAX_WINDOW_MB=32
     elif [ "$sizeMb" -ge 1024 ]; then
@@ -398,29 +419,25 @@ net_mem() {
         EXPECTED_MAX_WINDOW_MB=8
     fi
 
-    local TCP_ADV_WIN_SCALE=1
-    # -2 时窗口只占缓冲区 1/4，因此缓冲区 = 目标窗口 × 4
-    local socket_max_mb=$((EXPECTED_MAX_WINDOW_MB * 4))
+    local socket_max_mb=$EXPECTED_MAX_WINDOW_MB
 
-    # 安全阀：不超过 tcp_mem mid 的 1/4
-    local tcp_mid_mb=$((tcpMid * page_size_kb / 1024))
-    local quarter_mid_mb=$((tcp_mid_mb / 4))
+    # 安全阀：单连接上限不超过 (tcp_mid + udp_mid) 的 1/4
+    # 【修复】原脚本只用 tcp_mid，低估了一半可用预算
+    local mid_pages_mb=$(( (tcpMid + udpMid) * page_size_kb / 1024 ))
+    local quarter_mid_mb=$((mid_pages_mb / 4))
     [[ $socket_max_mb -gt $quarter_mid_mb ]] && socket_max_mb=$quarter_mid_mb
 
-    # 绝对限制
-    [[ $socket_max_mb -lt 8 ]]  && socket_max_mb=8
+    # 绝对限制：内核要求 tcp_rmem/tcp_wmem 三个值均 ≥ 4096
+    [[ $socket_max_mb -lt 8 ]]   && socket_max_mb=8
     [[ $socket_max_mb -gt 128 ]] && socket_max_mb=128
 
     local socket_max_bytes=$((socket_max_mb * 1024 * 1024))
 
-    #updateSysctlParam "net.ipv4.tcp_adv_win_scale" "${TCP_ADV_WIN_SCALE}"
     updateSysctlParam "net.ipv4.tcp_rmem" "8192 262144 ${socket_max_bytes}"
     updateSysctlParam "net.ipv4.tcp_wmem" "4096 65536 ${socket_max_bytes}"
-    #updateSysctlParam "net.core.rmem_default" "262144"
-    #updateSysctlParam "net.core.wmem_default" "262144"
 
     # ================================================================
-    # 3) UDP / 全局 max（服务 QUIC / HTTP3）
+    # 4) 全局 max（服务 QUIC / HTTP3 的 UDP 大报文）
     # ================================================================
     local UDP_BUF_BYTES=$((8 * 1024 * 1024))
     [[ $socket_max_bytes -gt $UDP_BUF_BYTES ]] && UDP_BUF_BYTES=$socket_max_bytes
@@ -429,25 +446,17 @@ net_mem() {
     updateSysctlParam "net.core.wmem_max" "${UDP_BUF_BYTES}"
 
     # ================================================================
-    # 4) conntrack / 队列等
+    # 5) conntrack / 队列
     # ================================================================
-    local conntrackMax=$((sizeMb * 1024 * 1024 / 16384 / 2))
+    local conntrackMax=$((sizeMb * 1024 * 1024 / 16384 / 2))   # 每 32KB 内存一条
     local min_ct=262144
     [ "$sizeMb" -le 1024 ] && min_ct=65536
     [[ $conntrackMax -lt $min_ct ]] && conntrackMax=$min_ct
-    [[ $conntrackMax -gt 4194304 ]] && conntrackMax=4194304
+    [[ $conntrackMax -gt 8388608 ]] && conntrackMax=8388608    # 上限放宽到 8M
     updateSysctlParam "net.netfilter.nf_conntrack_max" "${conntrackMax}"
 
     local conntrackBuckets=$((conntrackMax / 4))
     updateSysctlParam "net.netfilter.nf_conntrack_buckets" "${conntrackBuckets}"
-
-    local tw_buckets=$((conntrackMax / 2))
-    [[ $tw_buckets -lt 65536 ]] && tw_buckets=65536
-    updateSysctlParam "net.ipv4.tcp_max_tw_buckets" "${tw_buckets}"
-
-    local max_orphans=$((conntrackMax / 10))
-    [[ $max_orphans -lt 32768 ]] && max_orphans=32768
-    updateSysctlParam "net.ipv4.tcp_max_orphans" "${max_orphans}"
 
     local somaxconn
     if [ "$sizeMb" -ge 8192 ]; then
@@ -457,6 +466,7 @@ net_mem() {
     else
         somaxconn=65535
     fi
+
     updateSysctlParam "net.core.somaxconn" "${somaxconn}"
 
     local syn_backlog=$((somaxconn * 3 / 2))
